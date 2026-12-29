@@ -1,23 +1,24 @@
 /**
  * Workspace Manager — browser half.
  *
- * Entry point: the launcher button is a real child of the official workspaces
- * panel header, inserted in the free space between the section title and the
- * search field. Because it sits in that flex row it scrolls, slides and
- * collapses together with the dock, exactly like the shipped buttons; nothing
- * is positioned with coordinates. The shipped action group (width-locked to
- * two buttons) is left untouched. The popover itself renders in the
- * shell.overlay slot and follows the button.
+ * Entry point: the launcher button is registered in the official
+ * "sidebar.workspaces.header.action" slot, so the workspaces panel renders it
+ * beside its own header controls with the shipped button styling. It needs no
+ * DOM injection, no MutationObserver and no width probing, and it keeps
+ * working when a theme restyles or replaces the header's search field. The
+ * popover itself renders in the shell.overlay slot and follows the button.
  *
  * Ordering uses only official Client APIs:
  *   ctx.workspaces.insertBefore(workspaceId, beforeWorkspaceId)   (Host-persisted order)
  *   ctx.workspaces.delete(workspaceId)                            (removes the registration only)
  *
  * Path relocation works through the Host half (index.js + lib/): moving the
- * folder, re-registering the workspace entry and carrying conversations over
- * need Node (fs, session seeds, the official workspace registry). The row
- * action opens an inline dialog; the probe result decides whether "move the
- * folder too" is offered or the dialog degrades to a plain rebind.
+ * folder, updating the workspace's default environment and carrying
+ * conversations over need Node (fs, session forks, the official workspace
+ * registry). DSH 0.4 keeps the workspace id and its order: relocation updates
+ * the default environment's resources in place. The row action opens an
+ * inline dialog; the probe result decides whether "move the folder too" is
+ * offered or the dialog degrades to a plain rebind.
  *
  * Every row carries a drag handle on its left edge; dragging it resolves a
  * drop index from the row rectangles and then writes the whole desired order
@@ -88,13 +89,32 @@ window.__ModuleLoader__.load({
         repathMovedRename: '文件夹：已搬移',
         repathMovedCopy: '文件夹：已跨盘复制（旧目录可能残留，见日志）',
         repathNotMoved: '仅登记路径已更新，文件夹未搬动',
-        repathAttached: '会话：{n} 条已在目标目录，直接挂回新节点（id 不变）',
+        repathAttached: '会话：{n} 条已在目标目录，保留原记录（id 不变）',
         repathCarried: '会话：{n} 条已复刻历史并迁到新路径',
         repathPlainCreated: '已在新路径开一条空会话',
         repathArchived: '旧会话：{n} 条已归档',
+        repathWorkspaceKept: '工作区记录：保持不变（id、排序与置顶均保留）',
         repathOrderKept: '排序位：已保持',
         repathOrderLost: '排序位：未能保持，可在面板手动整理',
         repathResultOk: '知道了',
+        moveSessions: '移动会话',
+        moveSessionsTitle: '移动「{name}」中的会话',
+        moveSessionsHint: '选择目标工作区。移动只改变会话归属的工作区，不改变会话的工作目录、环境或文件。',
+        moveSessionsNone: '这个工作区没有可移动的会话',
+        moveSessionsNoTarget: '没有其它工作区可以接收会话',
+        moveTargetPlaceholder: '选择目标工作区…',
+        moveAction: '移动',
+        moveRunning: '运行中',
+        moveDone: '已移动「{session}」→「{workspace}」',
+        moveOk: '完成',
+        moveWorkspace: '移动工作区',
+        moveWorkspaceHint: '把当前会话移动到其他工作区',
+        moveWorkspaceAria: '移动工作区：当前「{name}」',
+        moveWorkspaceNoTarget: '没有其它工作区可以接收这个会话',
+        moveWorkspaceItemHint: '把当前会话移动到这里',
+        moveWorkspaceDone: '已移动到「{workspace}」',
+        moveWorkspaceFailed: '移动失败：{message}',
+        moveWorkspaceMoving: '移动中…',
       },
       en: {
         title: 'Workspace Manager',
@@ -142,13 +162,32 @@ window.__ModuleLoader__.load({
         repathMovedRename: 'Folder: moved',
         repathMovedCopy: 'Folder: copied across volumes (the old copy may remain; see logs)',
         repathNotMoved: 'Only the registered path changed; the folder did not move',
-        repathAttached: 'Sessions: {n} already at the target, re-attached as-is (same ids)',
+        repathAttached: 'Sessions: {n} already at the target, kept as-is (same ids)',
         repathCarried: 'Sessions: {n} replanted with their history at the new path',
         repathPlainCreated: 'A fresh empty session opened at the new path',
         repathArchived: 'Old sessions: {n} archived',
+        repathWorkspaceKept: 'Workspace: unchanged (same id, order and pin kept)',
         repathOrderKept: 'Sidebar position: kept',
         repathOrderLost: 'Sidebar position: not kept; tidy it up manually',
         repathResultOk: 'OK',
+        moveSessions: 'Move sessions',
+        moveSessionsTitle: 'Move sessions out of “{name}”',
+        moveSessionsHint: 'Pick a destination workspace. Moving only changes workspace membership; the session’s working directory, environment and files stay as they are.',
+        moveSessionsNone: 'This workspace has no movable sessions',
+        moveSessionsNoTarget: 'No other workspace can receive sessions',
+        moveTargetPlaceholder: 'Choose a destination…',
+        moveAction: 'Move',
+        moveRunning: 'Running',
+        moveDone: 'Moved “{session}” → “{workspace}”',
+        moveOk: 'Done',
+        moveWorkspace: 'Move workspace',
+        moveWorkspaceHint: 'Move this conversation to another workspace',
+        moveWorkspaceAria: 'Move workspace: currently “{name}”',
+        moveWorkspaceNoTarget: 'No other workspace can receive this conversation',
+        moveWorkspaceItemHint: 'Move this conversation here',
+        moveWorkspaceDone: 'Moved to “{workspace}”',
+        moveWorkspaceFailed: 'Move failed: {message}',
+        moveWorkspaceMoving: 'Moving…',
       },
     }
 
@@ -230,6 +269,17 @@ window.__ModuleLoader__.load({
       })
       const body = await response.json().catch(() => undefined)
       if (!body) throw new Error(`relocate HTTP ${response.status}`)
+      return body
+    }
+
+    async function apiMoveSession(payload) {
+      const response = await fetch('/dsh-workspace-manager/api/move-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = await response.json().catch(() => undefined)
+      if (!body) throw new Error(`move-session HTTP ${response.status}`)
       return body
     }
 
@@ -341,10 +391,38 @@ window.__ModuleLoader__.load({
       return winner
     }
 
+    // ---------------------------------------------------- session move helpers
+    const SESSION_MOVE_HIDDEN_ORIGINS = new Set(['subagent', 'side'])
+
+    /**
+     * Sessions a user can move from a workspace: ordinary, non-blank, currently
+     * visible rows in the workspace's accounting order. Subagent/side rows and
+     * archived rows stay hidden, matching the official workspace browser.
+     */
+    function movableSessions(workspace, sessionsById, archivedSessionIds) {
+      if (!workspace || !Array.isArray(workspace.sessionIds)) return []
+      const byId = sessionsById && typeof sessionsById === 'object' ? sessionsById : {}
+      const archived = new Set(Array.isArray(archivedSessionIds) ? archivedSessionIds : [])
+      const rows = []
+      for (const id of workspace.sessionIds) {
+        const session = byId[id]
+        if (!session) continue
+        if (session.blank === true) continue
+        if (session.origin !== undefined && SESSION_MOVE_HIDDEN_ORIGINS.has(session.origin)) continue
+        if (archived.has(id)) continue
+        rows.push(session)
+      }
+      return rows
+    }
+
+    function sessionLabel(session) {
+      if (!session) return ''
+      return session.displayTitle || session.title || session.id || ''
+    }
+
     // ----------------------------------------------------------------- icons
-    // The manager button is a DOM node inside the official header rather than a
-    // React element, so its icon ships as markup: the sync pass can rebuild the
-    // node whenever the official row is replaced.
+    // The manager button renders in an official list slot; its icon ships as
+    // static markup and is set once through dangerouslySetInnerHTML.
     const MANAGE_ICON_SVG =
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" fill-rule="evenodd" aria-hidden="true">' +
       '<path d="M14.8 8L11.9 10.25L11.4 13.89L8 12.5L4.6 13.89L4.1 10.25L1.2 8L4.1 5.75L4.6 2.11L8 3.5L11.4 2.11L11.9 5.75Z' +
@@ -450,9 +528,30 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Move sessions: two opposing arrows, the universal transfer affordance.
+    function iconMove() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          width: 13,
+          height: 13,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.3,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+        },
+        h('path', {
+          d: 'M2.5 5.2h10M9.8 2.5l2.7 2.7-2.7 2.7M13.5 10.8h-10M6.2 8.1 3.5 10.8l2.7 2.7',
+        }),
+      )
+    }
+
     // ------------------------------------------------------------------ css
     const CSS = `
-.wsm-launcher{flex:none;width:28px;height:28px;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
+.wsm-launcher{flex:none;width:28px;height:28px;margin-left:0;display:inline-flex;align-items:center;justify-content:center;padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
 .wsm-launcher:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .wsm-launcher[data-active="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-brand-primary)}
 .wsm-card{position:fixed;z-index:901;display:flex;flex-direction:column;overflow:hidden;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 16px 40px rgba(0,0,0,.34);font-size:13px;line-height:1.45;pointer-events:auto}
@@ -490,6 +589,19 @@ window.__ModuleLoader__.load({
 .wsm-repath-toggle{margin-top:2px}
 .wsm-repath-note{font-size:11px;color:var(--dsw-alias-label-secondary);margin-top:2px}
 .wsm-repath-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:10px}
+.wsm-move{margin:2px 2px 6px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}
+.wsm-move-title{font-size:12.5px;font-weight:600}
+.wsm-move-note{font-size:11px;color:var(--dsw-alias-label-secondary);margin-top:4px}
+.wsm-move-ok{font-size:11px;color:var(--dsw-alias-brand-primary);margin-top:4px}
+.wsm-move-list{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:220px;overflow:auto}
+.wsm-move-row{display:flex;align-items:center;gap:6px;min-width:0}
+.wsm-move-row-main{flex:1;min-width:0}
+.wsm-move-row-title{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wsm-move-row-meta{font-size:10.5px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wsm-move-select{flex:none;height:24px;max-width:150px;min-width:104px;padding:0 4px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:11.5px}
+.wsm-move-select:focus{outline:none;border-color:var(--dsw-alias-brand-primary)}
+.wsm-move-row .wsm-btn{height:24px;padding:0 8px;font-size:11.5px;flex:none}
+.wsm-move-actions{display:flex;justify-content:flex-end;margin-top:8px}
 .wsm-sidebar-pin{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;margin:-4px;padding:0;border:0;border-radius:var(--dsw-radius-xs,4px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
 .wsm-sidebar-pin:focus-visible{outline-offset:-2px}
 .wsm-sidebar-pin[data-on="true"]{color:var(--dsw-alias-state-warn-primary)}
@@ -533,6 +645,25 @@ window.__ModuleLoader__.load({
 .wsm-clean{margin:0 6px 8px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}
 .wsm-foot{flex:none;display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-top:1px solid var(--dsw-alias-border-l1)}
 .wsm-error{font-size:11px;color:var(--dsw-alias-state-error-primary);white-space:pre-line}
+.wsm-move-anchor{position:relative;display:inline-flex;align-items:center;gap:8px;min-width:0}
+.wsm-move-chip{display:inline-flex;align-items:center;gap:6px;height:32px;max-width:260px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:500 13px/20px var(--dsw-font-family,inherit);cursor:pointer;transition:background .12s ease,border-color .12s ease}
+.wsm-move-chip:hover:not(:disabled),.wsm-move-chip[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2))}
+.wsm-move-chip:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+.wsm-move-chip:disabled{opacity:.55;cursor:default}
+.wsm-move-chip-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--dsw-alias-label-primary)}
+.wsm-move-chip-icon svg,.wsm-move-chip-chevron svg{display:block}
+.wsm-move-chip-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-move-chip-chevron{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.wsm-move-status{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary)}
+.wsm-move-status[data-kind="err"]{color:var(--dsw-alias-state-error-primary)}
+.wsm-move-menu{position:fixed;z-index:2147483001;box-sizing:border-box;width:288px;max-width:min(288px,calc(100vw - 16px));overflow-y:auto;padding:4px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 12px 32px rgba(0,0,0,.28);font-size:13px}
+.wsm-move-menu *{box-sizing:border-box}
+.wsm-move-menu-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:7px 8px;border:0;border-radius:6px;background:transparent;color:inherit;text-align:left;cursor:pointer}
+.wsm-move-menu-item:hover:not(:disabled),.wsm-move-menu-item:focus-visible{background:color-mix(in srgb,currentColor 14%,transparent);outline:none}
+.wsm-move-menu-item:disabled{opacity:.55;cursor:default}
+.wsm-move-menu-name{font-size:13px;line-height:20px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-move-menu-desc{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-move-menu-note{padding:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
 `
 
     // --------------------------------------------------------- header anchor
@@ -547,10 +678,10 @@ window.__ModuleLoader__.load({
     // Pure width math: the drag handle, the content-based default and the
     // viewport clamp all go through these, so they can be tested without a DOM.
     // `ROW_CHROME_WIDTH` is everything in a row that is not the title: grip,
-    // four icon buttons, their gaps, row/list paddings and the card border.
+    // five icon buttons, their gaps, row/list paddings and the card border.
     const PANEL_MIN_WIDTH = 300
     const PANEL_MAX_WIDTH = 760
-    const ROW_CHROME_WIDTH = 150
+    const ROW_CHROME_WIDTH = 174
 
     function clampPanelWidth(value, viewportWidth) {
       const viewport = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1024
@@ -569,7 +700,9 @@ window.__ModuleLoader__.load({
     // of the button, dropping below it. Width is the user's choice when they
     // dragged the right edge, otherwise the content-based default.
     function measure(anchorRect, widthOverride) {
-      const header = document.querySelector('[class*="sectionHeader"]')
+      const header =
+        document.querySelector('[data-sidebar-workspace-header]') ??
+        document.querySelector('[class*="sectionHeader"]')
       const rootRect = header?.parentElement?.getBoundingClientRect()
       const headerRect = header?.getBoundingClientRect()
       const width = clampPanelWidth(
@@ -953,6 +1086,51 @@ window.__ModuleLoader__.load({
         }
 
         // ---------------------------------------------------------- launcher
+        // The button is an entry of the official workspace header action slot
+        // ("sidebar.workspaces.header.action"). The workspaces panel renders it
+        // in its header action cluster with the same 28px button treatment as
+        // its own controls, so it stays in the flex row, follows the dock on
+        // resize/collapse, survives React re-renders, and does not depend on
+        // the search field keeping its shipped shape (custom themes hide or
+        // replace that field, which is what broke the old DOM insertion).
+        // The popover anchors on this button through LAUNCHER_ATTR.
+        function LauncherButton() {
+          const tr = useTranslate()
+          const open = useStore(panel).open === true
+          const label = tr(open ? 'close' : 'open')
+          const onClick = (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            if (panel.get().open) {
+              panel.set({ open: false })
+              return
+            }
+            const rect = event.currentTarget.getBoundingClientRect()
+            panel.set({
+              open: true,
+              anchor: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+            })
+          }
+          return h('button', {
+            type: 'button',
+            className: 'wsm-launcher',
+            [LAUNCHER_ATTR]: '',
+            'data-active': open ? 'true' : 'false',
+            'aria-expanded': open ? 'true' : 'false',
+            'aria-label': label,
+            title: label,
+            onClick,
+            onPointerDown: (event) => event.stopPropagation(),
+            dangerouslySetInnerHTML: { __html: MANAGE_ICON_SVG },
+          })
+        }
+
+        // Legacy DSH 0.2/0.3 fallback: those releases have no
+        // "sidebar.workspaces.header.action" slot, so the launcher falls back
+        // to the original DOM insertion below. DSH 0.4+ never runs this path;
+        // there the slot button above is the only launcher (which is why
+        // dsh-claude-style's restyled search field cannot hide it).
+        // ---------------------------------------------------------- launcher
         // The button is a plain DOM node in the official header row (React
         // rebuilds that row at will, so the sync pass re-inserts it). It lives
         // between the section title and the search field because that is where
@@ -960,6 +1138,12 @@ window.__ModuleLoader__.load({
         // free-space margin, and the button takes that margin over while it is
         // mounted. Animations, scrolling and the dock's own shift therefore
         // carry the button along with the official controls — no coordinates.
+        let launcherSlotDeclared = false
+        let legacyLauncherActive = false
+        let legacyLauncherObserver = null
+        let legacyLauncherOffPanel = null
+        let legacyLauncherOnResize = null
+        let legacyFallbackTimer
         let launcherNode = null
         let launcherSlot = null
         let launcherSuppressedWidth = -1
@@ -1000,6 +1184,7 @@ window.__ModuleLoader__.load({
           node.type = 'button'
           node.setAttribute(LAUNCHER_ATTR, '')
           node.className = 'wsm-launcher'
+          node.style.marginLeft = 'auto'
           node.innerHTML = MANAGE_ICON_SVG
           // The row itself handles presses; the button's must not reach it.
           const swallow = (event) => event.stopPropagation()
@@ -1113,11 +1298,172 @@ window.__ModuleLoader__.load({
           }, delay)
         }
 
+        function startLegacyLauncher() {
+          if (legacyLauncherActive || launcherSlotDeclared || typeof document === 'undefined') return
+          legacyLauncherActive = true
+          legacyLauncherObserver = new MutationObserver(() => scheduleLauncher(60))
+          legacyLauncherObserver.observe(document.body, { childList: true, subtree: true })
+          legacyLauncherOnResize = () => {
+            launcherSuppressedWidth = -1
+            launcherRemeasure = true
+            scheduleLauncher(0)
+          }
+          window.addEventListener('resize', legacyLauncherOnResize)
+          legacyLauncherOffPanel = panel.subscribe(() => scheduleLauncher(0))
+          scheduleLauncher(0)
+        }
+
+        function stopLegacyLauncher() {
+          legacyLauncherActive = false
+          legacyLauncherObserver?.disconnect()
+          legacyLauncherObserver = null
+          if (legacyLauncherOnResize !== null) {
+            window.removeEventListener('resize', legacyLauncherOnResize)
+            legacyLauncherOnResize = null
+          }
+          if (legacyLauncherOffPanel !== null) {
+            legacyLauncherOffPanel()
+            legacyLauncherOffPanel = null
+          }
+          if (launcherTimer !== undefined) {
+            clearTimeout(launcherTimer)
+            launcherTimer = undefined
+          }
+          launcherResizer?.disconnect()
+          launcherResizer = null
+          launcherClassObserver?.disconnect()
+          launcherClassObserver = null
+          launcherHeader = null
+          removeLauncher()
+        }
+
+
         // ------------------------------------------------------------ surface
         function useTranslate() {
           const [, setTick] = React.useState(0)
           React.useEffect(() => ctx.locale.subscribe(() => setTick((n) => n + 1)), [])
           return t()
+        }
+
+        // Move the current conversation to another workspace from the chip
+        // above the composer. The host endpoint is shared with the panel dialog.
+        const MOVE_FOLDER_ICON_SVG = "<svg width=\"16\" height=\"16\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\" stroke-width=\"1\"><path d=\"M2.55912 7.93683C2.67584 7.49906 3.0723 7.19446 3.52536 7.19446H13.6491C14.3061 7.19446 14.7846 7.81725 14.6153 8.45209L13.4411 12.856C13.3244 13.2938 12.9279 13.5984 12.4748 13.5984H2.35113C1.69411 13.5984 1.21562 12.9756 1.38489 12.3407L2.55912 7.93683Z\" fill=\"currentColor\" opacity=\"0.16\"></path><path d=\"M13.6491 6.69446C14.6346 6.69453 15.3522 7.62895 15.0983 8.58118L13.9245 12.9845C13.7494 13.6412 13.1539 14.0988 12.4743 14.0988H2.35126C1.36574 14.0988 0.648153 13.1643 0.902044 12.212L2.07587 7.80774C2.25102 7.15128 2.84567 6.69455 3.52509 6.69446H13.6491ZM3.52509 7.69446C3.29865 7.69455 3.10004 7.84674 3.04169 8.06555L1.86786 12.4698C1.78345 12.7872 2.02285 13.0988 2.35126 13.0988H12.4743C12.7007 13.0988 12.8992 12.9463 12.9577 12.7277L14.1325 8.32336C14.2171 8.00598 13.9776 7.69453 13.6491 7.69446H3.52509Z\" fill=\"currentColor\"></path><path d=\"M4.7666 1.90137C5.13227 1.90144 5.48571 2.03525 5.75977 2.27734L7.27246 3.61328C7.36379 3.69382 7.48174 3.73828 7.60352 3.73828H12.3994C13.2276 3.73841 13.8993 4.41005 13.8994 5.23828V6.7168C13.8183 6.70327 13.735 6.69436 13.6494 6.69434H12.8994V5.23828C12.8993 4.96233 12.6754 4.73841 12.3994 4.73828H7.60352C7.23781 4.73828 6.88446 4.60438 6.61035 4.3623L5.09766 3.02637C5.00636 2.94576 4.88838 2.90144 4.7666 2.90137H2.0498C1.77366 2.90137 1.5498 3.12523 1.5498 3.40137V9.78223L0.902344 12.2119C0.648452 13.1642 1.36604 14.0986 2.35156 14.0986H2.0498C1.2214 14.0986 0.549838 13.427 0.549805 12.5986V3.40137C0.549805 2.57294 1.22138 1.90137 2.0498 1.90137H4.7666Z\" fill=\"currentColor\"></path></svg>"
+        const MOVE_CHEVRON_ICON_SVG = "<svg width=\"12\" height=\"12\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"1 1 14 14\" fill=\"none\" stroke-width=\"1\"><path vector-effect=\"non-scaling-stroke\" d=\"M4 6L7.29289 9.29289C7.68342 9.68342 8.31658 9.68342 8.70711 9.29289L12 6\" stroke=\"currentColor\"></path></svg>"
+        function MoveWorkspaceControl({ sessionId }) {
+          const tr = useTranslate()
+          const workspaces = useSnapshot(ctx.workspaces.list)
+          const [open, setOpen] = React.useState(false)
+          const [busyId, setBusyId] = React.useState(null)
+          const [notice, setNotice] = React.useState(null)
+          const [anchor, setAnchor] = React.useState(null)
+          const rootRef = React.useRef(null)
+          const items = Array.isArray(workspaces.items) ? workspaces.items : []
+          const current = items.find((item) => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
+          const candidates = current ? items.filter((item) => item.workspaceId !== current.workspaceId) : []
+          const labelOf = (workspace) => workspace.title || workspace.path || workspace.workspaceId
+          const currentLabel = current ? labelOf(current) : ''
+          React.useEffect(() => {
+            if (!open) return undefined
+            const onPointerDown = (event) => {
+              const target = event.target
+              if (rootRef.current && rootRef.current.contains(target)) return
+              if (target instanceof Element && target.closest('.wsm-move-menu') !== null) return
+              setOpen(false)
+            }
+            const onKeyDown = (event) => { if (event.key === 'Escape') setOpen(false) }
+            document.addEventListener('mousedown', onPointerDown, true)
+            document.addEventListener('keydown', onKeyDown, true)
+            return () => {
+              document.removeEventListener('mousedown', onPointerDown, true)
+              document.removeEventListener('keydown', onKeyDown, true)
+            }
+          }, [open])
+          React.useEffect(() => {
+            if (notice === null) return undefined
+            const timer = setTimeout(() => setNotice(null), 4000)
+            return () => clearTimeout(timer)
+          }, [notice])
+          if (sessionId === undefined || current === undefined) return null
+          const toggle = () => {
+            if (open) { setOpen(false); return }
+            const rect = rootRef.current ? rootRef.current.getBoundingClientRect() : null
+            setAnchor(rect === null ? null : { left: rect.left, top: rect.top, bottom: rect.bottom })
+            setNotice(null)
+            setOpen(true)
+          }
+          const choose = async (target) => {
+            if (busyId !== null || target === undefined) return
+            setOpen(false)
+            setBusyId(target.workspaceId)
+            setNotice(null)
+            try {
+              const result = await apiMoveSession({ workspaceId: current.workspaceId, sessionId, targetWorkspaceId: target.workspaceId })
+              if (!result || result.ok !== true) {
+                const reason = result && result.hint ? (String(result.message || '') + '\n' + result.hint) : (result && result.message) || 'move-session failed'
+                throw new Error(reason)
+              }
+              setNotice({ kind: 'ok', text: tr('moveWorkspaceDone', { workspace: labelOf(target) }) })
+            } catch (reason) {
+              setNotice({ kind: 'err', text: tr('moveWorkspaceFailed', { message: reason instanceof Error ? reason.message : String(reason) }) })
+            } finally {
+              setBusyId(null)
+            }
+          }
+          const menuStyle = () => {
+            if (anchor === null) return undefined
+            const width = 288
+            const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8))
+            const above = anchor.top - 10
+            const below = window.innerHeight - anchor.bottom - 10
+            if (above >= 260 || above >= below) {
+              return { left: left + 'px', bottom: (window.innerHeight - anchor.top + 6) + 'px', maxHeight: Math.max(160, above) + 'px' }
+            }
+            return { left: left + 'px', top: (anchor.bottom + 6) + 'px', maxHeight: Math.max(160, below) + 'px' }
+          }
+          let portal = (node) => node
+          try {
+            const ReactDOM = require('react-dom')
+            if (ReactDOM && typeof ReactDOM.createPortal === 'function') portal = (node) => ReactDOM.createPortal(node, document.body)
+          } catch {}
+          const menu = open
+            ? portal(h('div', { className: 'wsm-move-menu', role: 'menu', style: menuStyle() },
+                candidates.length === 0
+                  ? h('div', { className: 'wsm-move-menu-note' }, tr('moveWorkspaceNoTarget'))
+                  : candidates.map((item) => {
+                      const name = labelOf(item)
+                      const desc = item.path && item.path !== name ? item.path : tr('moveWorkspaceItemHint')
+                      return h('button', {
+                        key: item.workspaceId,
+                        type: 'button',
+                        className: 'wsm-move-menu-item',
+                        role: 'menuitem',
+                        disabled: busyId !== null,
+                        onClick: () => { void choose(item) },
+                      },
+                        h('span', { className: 'wsm-move-menu-name' }, name),
+                        h('span', { className: 'wsm-move-menu-desc' }, busyId === item.workspaceId ? tr('moveWorkspaceMoving') : desc),
+                      )
+                    })
+              ))
+            : null
+          return h('span', { className: 'wsm-move-anchor', ref: rootRef },
+            h('button', {
+              type: 'button',
+              className: 'wsm-move-chip',
+              title: tr('moveWorkspaceHint'),
+              'aria-label': tr('moveWorkspaceAria', { name: currentLabel }),
+              'aria-haspopup': 'menu',
+              'aria-expanded': open ? 'true' : 'false',
+              disabled: busyId !== null,
+              onClick: toggle,
+            },
+              h('span', { className: 'wsm-move-chip-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: MOVE_FOLDER_ICON_SVG } }),
+              h('span', { className: 'wsm-move-chip-label' }, currentLabel),
+              h('span', { className: 'wsm-move-chip-chevron', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: MOVE_CHEVRON_ICON_SVG } }),
+            ),
+            notice === null ? null : h('span', { className: 'wsm-move-status', 'data-kind': notice.kind, role: notice.kind === 'err' ? 'alert' : 'status' }, notice.text),
+            menu,
+          )
         }
 
         // Inline dialog replacing the workspace row. One box covers both
@@ -1265,6 +1611,110 @@ window.__ModuleLoader__.load({
           )
         }
 
+        // Inline dialog for moving sessions out of one workspace. Each visible
+        // session carries its own destination picker; moving is a host-side
+        // detach + attach on the workspace accounts, so the row disappears from
+        // this list while the conversation itself stays untouched.
+        function MoveSessionsDialog({ workspace, sessions, workspaces, busy, onMove, onCancel }) {
+          const tr = useTranslate()
+          const title = workspace.title || workspace.path
+          const [targets, setTargets] = React.useState({})
+          const [notice, setNotice] = React.useState(null)
+          const rows = movableSessions(workspace, sessions.byId, workspaces.archivedSessionIds)
+          const candidates = workspaces.items.filter((item) => item.workspaceId !== workspace.workspaceId)
+          const titleOf = (workspaceId) => {
+            const item = candidates.find((candidate) => candidate.workspaceId === workspaceId)
+            return item ? item.title || item.path || item.workspaceId : workspaceId
+          }
+          const move = async (session) => {
+            const targetId = targets[session.id]
+            if (!targetId || busy) return
+            const label = sessionLabel(session)
+            const destination = titleOf(targetId)
+            const ok = await onMove(session.id, targetId)
+            if (!ok) return
+            setTargets((current) => {
+              const next = { ...current }
+              delete next[session.id]
+              return next
+            })
+            setNotice(tr('moveDone', { session: label, workspace: destination }))
+          }
+
+          return h(
+            'div',
+            { className: 'wsm-move' },
+            h('div', { className: 'wsm-move-title' }, tr('moveSessionsTitle', { name: title })),
+            h('div', { className: 'wsm-move-note' }, tr('moveSessionsHint')),
+            notice ? h('div', { className: 'wsm-move-ok', role: 'status' }, notice) : null,
+            candidates.length === 0
+              ? h('div', { className: 'wsm-repath-note' }, tr('moveSessionsNoTarget'))
+              : rows.length === 0
+                ? h('div', { className: 'wsm-repath-note' }, tr('moveSessionsNone'))
+                : h(
+                    'div',
+                    { className: 'wsm-move-list' },
+                    rows.map((session) => {
+                      const running = sessionRunning(session.id, sessions)
+                      const selected = targets[session.id] ?? ''
+                      const label = sessionLabel(session)
+                      return h(
+                        'div',
+                        { key: session.id, className: 'wsm-move-row', 'data-wsm-session': session.id },
+                        h(
+                          'div',
+                          { className: 'wsm-move-row-main' },
+                          h('div', { className: 'wsm-move-row-title', title: label }, label),
+                          running ? h('div', { className: 'wsm-move-row-meta' }, tr('moveRunning')) : null,
+                        ),
+                        h(
+                          'select',
+                          {
+                            className: 'wsm-move-select',
+                            'aria-label': tr('moveSessions'),
+                            value: selected,
+                            disabled: busy,
+                            onChange: (event) => {
+                              const value = event.target.value
+                              setTargets((current) => ({ ...current, [session.id]: value }))
+                            },
+                          },
+                          h('option', { value: '' }, tr('moveTargetPlaceholder')),
+                          candidates.map((candidate) =>
+                            h(
+                              'option',
+                              { key: candidate.workspaceId, value: candidate.workspaceId },
+                              candidate.title || candidate.path || candidate.workspaceId,
+                            ),
+                          ),
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'wsm-btn',
+                            disabled: busy || selected.length === 0,
+                            onClick: () => {
+                              void move(session)
+                            },
+                          },
+                          tr('moveAction'),
+                        ),
+                      )
+                    }),
+                  ),
+            h(
+              'div',
+              { className: 'wsm-move-actions' },
+              h(
+                'button',
+                { type: 'button', className: 'wsm-btn', disabled: busy, onClick: onCancel },
+                tr('moveOk'),
+              ),
+            ),
+          )
+        }
+
         function togglePin(workspaceId) {
           const current = prefs.get()
           const pinned = current.pinned.includes(workspaceId)
@@ -1290,12 +1740,16 @@ window.__ModuleLoader__.load({
           const [localOrder, setLocalOrder] = React.useState(null)
           const [reloc, setReloc] = React.useState(null)
           const [relocResult, setRelocResult] = React.useState(null)
+          const [moverId, setMoverId] = React.useState(null)
           // Filter box at the top: the rows below narrow on every keystroke.
           const [filter, setFilter] = React.useState('')
           // Host capability: opening a folder needs the desktop opener. The
           // button only appears once the Host confirms it, so a headless host
           // never shows a control that cannot work.
           const [canOpenPath, setCanOpenPath] = React.useState(false)
+          // Moving a session needs DSH 0.4's workspace.detachSession; older
+          // hosts report false and the row keeps only the actions they serve.
+          const [canMoveSessions, setCanMoveSessions] = React.useState(false)
           // Width: a dragged width wins; otherwise the panel sizes itself to the
           // longest workspace name once, at open time.
           const [autoWidth, setAutoWidth] = React.useState(null)
@@ -1320,7 +1774,9 @@ window.__ModuleLoader__.load({
             let live = true
             apiCapabilities()
               .then((body) => {
-                if (live) setCanOpenPath(body.canOpenPath === true)
+                if (!live) return
+                setCanOpenPath(body.canOpenPath === true)
+                setCanMoveSessions(body.canMoveSessions === true)
               })
               .catch(() => {
                 /* Host half absent: keep the row actions it can serve. */
@@ -1481,14 +1937,16 @@ window.__ModuleLoader__.load({
           }
 
           const run = async (operation) => {
-            if (busy) return
+            if (busy) return false
             setBusy(true)
             setError(null)
             try {
               await operation()
               setConfirm(null)
+              return true
             } catch (reason) {
               setError(tr('failed', { message: reason instanceof Error ? reason.message : String(reason) }))
+              return false
             } finally {
               setBusy(false)
             }
@@ -1512,7 +1970,15 @@ window.__ModuleLoader__.load({
           // dialog degrades to a plain rebind (registered directory is gone).
           const openRelocate = (workspaceId) => {
             setRelocResult(null)
+            setMoverId(null)
             setReloc({ id: workspaceId })
+          }
+
+          const openMover = (workspaceId) => {
+            setConfirm(null)
+            setReloc(null)
+            setRelocResult(null)
+            setMoverId(workspaceId)
           }
 
           const executeRelocate = (workspaceId, payload) =>
@@ -1527,16 +1993,17 @@ window.__ModuleLoader__.load({
                 throw reason
               }
               setReloc(null)
-              // The workspace id changed with the record; keep the pin state
-              // attached to the workspace, not to a stale id.
-              const current = prefs.get()
-              if (current.pinned.includes(workspaceId) && typeof result.newWorkspaceId === 'string') {
-                prefs.set({
-                  ...current,
-                  pinned: current.pinned.map((id) => (id === workspaceId ? result.newWorkspaceId : id)),
-                })
-              }
+              // DSH 0.4 keeps the workspace id, so pins and order need no remapping.
               setRelocResult(result)
+            })
+
+          const executeSessionMove = (workspaceId, sessionId, targetWorkspaceId) =>
+            run(async () => {
+              const result = await apiMoveSession({ workspaceId, sessionId, targetWorkspaceId })
+              if (!result.ok) {
+                const reason = new Error(result.hint ? `${result.message}\n${result.hint}` : result.message)
+                throw reason
+              }
             })
 
           // Drag-to-reorder from the left grip (pointer events, ported from
@@ -1544,7 +2011,7 @@ window.__ModuleLoader__.load({
           // translate with a transition to open the target slot, and the drop
           // index is resolved from the measured row heights every frame.
           const beginDrag = (event, index) => {
-            if (busy || confirm || reloc || dragRef.current || query) return
+            if (busy || confirm || reloc || moverId || dragRef.current || query) return
             if (event.pointerType === 'mouse' && event.button !== 0) return
             const list = listRef.current
             if (!list) return
@@ -1761,6 +2228,7 @@ window.__ModuleLoader__.load({
             const runningCount = workspace.sessionIds.filter((id) => sessionRunning(id, sessions)).length
             const pinned = state.pinned.includes(workspace.workspaceId)
             const title = workspace.title || workspace.path
+            const movable = movableSessions(workspace, sessions.byId, workspaces.archivedSessionIds)
 
             if (reloc?.id === workspace.workspaceId) {
               return h(RelocateDialog, {
@@ -1802,6 +2270,18 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               )
+            }
+
+            if (moverId === workspace.workspaceId) {
+              return h(MoveSessionsDialog, {
+                key: workspace.workspaceId,
+                workspace,
+                sessions,
+                workspaces,
+                busy,
+                onMove: (sessionId, targetId) => executeSessionMove(workspace.workspaceId, sessionId, targetId),
+                onCancel: () => setMoverId(null),
+              })
             }
 
             const meta = runningCount > 0
@@ -1901,6 +2381,20 @@ window.__ModuleLoader__.load({
                   },
                   iconRepath(),
                 ),
+                canMoveSessions
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'wsm-icon wsm-reveal',
+                        title: tr('moveSessions'),
+                        'aria-label': tr('moveSessions'),
+                        disabled: busy || items.length < 2 || movable.length === 0,
+                        onClick: () => openMover(workspace.workspaceId),
+                      },
+                      iconMove(),
+                    )
+                  : null,
                 h(
                   'button',
                   {
@@ -2057,6 +2551,9 @@ window.__ModuleLoader__.load({
                     { className: 'wsm-repath-note' },
                     relocResult.orderKept ? tr('repathOrderKept') : tr('repathOrderLost'),
                   ),
+                  relocResult.inPlace === true || relocResult.oldWorkspaceId === relocResult.newWorkspaceId
+                    ? h('div', { className: 'wsm-repath-note' }, tr('repathWorkspaceKept'))
+                    : null,
                   h(
                     'div',
                     { className: 'wsm-confirm-actions' },
@@ -2100,39 +2597,14 @@ window.__ModuleLoader__.load({
           )
         }
 
-        // The popover is the only React surface left in the overlay slot; the
-        // launcher lives in the official header (see syncLauncher). Closing on
-        // an outside press is done with a listener instead of a full-screen
+        // The popover renders in the overlay slot; the launcher is a separate
+        // entry in the official header action slot (see LauncherButton). Closing
+        // on an outside press is done with a listener instead of a full-screen
         // backdrop, so the header button itself stays clickable and toggles.
         function Surface() {
           const open = useStore(panel)
           return open.open ? h(Panel) : null
         }
-
-        ctx.effect(() => {
-          const observer = new MutationObserver(() => scheduleLauncher(60))
-          observer.observe(document.body, { childList: true, subtree: true })
-          const onResize = () => {
-            launcherSuppressedWidth = -1
-            launcherRemeasure = true
-            scheduleLauncher(0)
-          }
-          window.addEventListener('resize', onResize)
-          const offPanel = panel.subscribe(() => scheduleLauncher(0))
-          scheduleLauncher(0)
-          return () => {
-            observer.disconnect()
-            window.removeEventListener('resize', onResize)
-            if (launcherTimer !== undefined) clearTimeout(launcherTimer)
-            offPanel()
-            launcherResizer?.disconnect()
-            launcherResizer = null
-            launcherClassObserver?.disconnect()
-            launcherClassObserver = null
-            launcherHeader = null
-            removeLauncher()
-          }
-        }, 'workspace-manager: launcher')
 
         ctx.effect(() => {
           // HMR re-executes this bundle while the document persists: overwrite
@@ -2146,6 +2618,38 @@ window.__ModuleLoader__.load({
           }
         }, 'workspace-manager: styles')
 
+        ctx.slots.inject('sidebar.workspaces.header.action', () => {
+          launcherSlotDeclared = true
+          stopLegacyLauncher()
+          return ctx.slots.register(
+            {
+              name: 'sidebar.workspaces.header.action',
+              id: 'workspace-manager',
+              order: 60,
+            },
+            LauncherButton,
+          )
+        })
+
+        // DSH 0.2/0.3 declare neither the header action slot nor a replacement.
+        // Give a later declaration one turn of the event loop, then fall back
+        // to the old title-row insertion. If the slot is declared later, its
+        // inject callback stops this fallback before registering LauncherButton.
+        ctx.effect(() => {
+          if (launcherSlotDeclared) return () => {}
+          legacyFallbackTimer = setTimeout(() => {
+            legacyFallbackTimer = undefined
+            if (!launcherSlotDeclared) startLegacyLauncher()
+          }, 250)
+          return () => {
+            if (legacyFallbackTimer !== undefined) {
+              clearTimeout(legacyFallbackTimer)
+              legacyFallbackTimer = undefined
+            }
+            stopLegacyLauncher()
+          }
+        }, 'workspace-manager: launcher fallback')
+
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register(
             {
@@ -2156,6 +2660,17 @@ window.__ModuleLoader__.load({
             Surface,
           ),
         )
+
+        ctx.effect(() => {
+          window.__dshWorkspaceMoveControl = MoveWorkspaceControl
+          window.dispatchEvent(new Event('dsh:workspace-move-control-changed'))
+          return () => {
+            if (window.__dshWorkspaceMoveControl === MoveWorkspaceControl) {
+              try { delete window.__dshWorkspaceMoveControl } catch { window.__dshWorkspaceMoveControl = undefined }
+              window.dispatchEvent(new Event('dsh:workspace-move-control-changed'))
+            }
+          }
+        }, 'workspace-manager: composer move control')
       },
     }
   },
