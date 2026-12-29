@@ -40,6 +40,14 @@ window.__ModuleLoader__.load({
     const NS = 'workspaceManager'
     const PREFS_KEY = 'dsh-workspace-manager:prefs:v1'
     const STYLE_ID = 'wsm-styles'
+    const ITEMS_SLOT = 'c-joe1.composer-dock-row.items'
+    const useIsoLayoutEffect = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : React.useEffect
+    let portalInto = null
+    try {
+      const ReactDOM = require('react-dom')
+      if (ReactDOM && typeof ReactDOM.createPortal === 'function') portalInto = (node, container) => ReactDOM.createPortal(node, container)
+    } catch {}
+
 
     // ---------------------------------------------------------------- locale
     const DICT = {
@@ -645,7 +653,7 @@ window.__ModuleLoader__.load({
 .wsm-clean{margin:0 6px 8px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}
 .wsm-foot{flex:none;display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-top:1px solid var(--dsw-alias-border-l1)}
 .wsm-error{font-size:11px;color:var(--dsw-alias-state-error-primary);white-space:pre-line}
-.wsm-move-anchor{position:relative;display:inline-flex;align-items:center;gap:8px;min-width:0}
+.wsm-move-anchor{position:relative;display:inline-flex;align-items:center;gap:8px;min-width:0;flex:0 0 auto}
 .wsm-move-chip{display:inline-flex;align-items:center;gap:6px;height:32px;max-width:260px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:500 13px/20px var(--dsw-font-family,inherit);cursor:pointer;transition:background .12s ease,border-color .12s ease}
 .wsm-move-chip:hover:not(:disabled),.wsm-move-chip[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2))}
 .wsm-move-chip:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
@@ -664,6 +672,13 @@ window.__ModuleLoader__.load({
 .wsm-move-menu-name{font-size:13px;line-height:20px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-move-menu-desc{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-move-menu-note{padding:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.wsm-solo-anchor{display:none!important}
+.wsm-solo-row{position:relative;left:4px;box-sizing:border-box;display:block;flex:none;height:32px;width:calc(100% - var(--dsh-composer-side-clearance,0px) * 2);max-width:var(--dsh-composer-card-max-width,100%);margin:0 auto 5px;padding:0;min-width:0}
+.wsm-solo-row--inline{margin-bottom:-1px}
+.wsm-solo-row--empty{height:0;margin:0;overflow:hidden;pointer-events:none}
+.wsm-solo-viewport{box-sizing:border-box;display:flex;flex-direction:row;flex-wrap:nowrap;align-items:center;gap:6px;width:100%;height:32px;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-ms-overflow-style:none}
+.wsm-solo-viewport::-webkit-scrollbar{display:none;width:0;height:0}
+.wsm-solo-viewport > *{flex:0 0 auto}
 `
 
     // --------------------------------------------------------- header anchor
@@ -718,6 +733,198 @@ window.__ModuleLoader__.load({
         top,
         width,
         maxHeight: Math.max(220, window.innerHeight - top - 16),
+      }
+    }
+
+    /** Subscribe to whether the shared row plugin has declared its child slot. */
+    function useSharedRowDeclared(ctx) {
+      const [declared, setDeclared] = React.useState(() => {
+        try { return typeof ctx.slots.spec === 'function' && ctx.slots.spec(ITEMS_SLOT) !== undefined } catch { return false }
+      })
+      React.useEffect(() => {
+        let active = true
+        const sync = () => {
+          if (!active) return
+          let next = false
+          try { next = typeof ctx.slots.spec === 'function' && ctx.slots.spec(ITEMS_SLOT) !== undefined } catch {}
+          setDeclared((prev) => (prev === next ? prev : next))
+        }
+        sync()
+        let unsubscribe
+        try { unsubscribe = typeof ctx.slots.subscribe === 'function' ? ctx.slots.subscribe(ITEMS_SLOT, sync) : undefined } catch {}
+        return () => {
+          active = false
+          if (typeof unsubscribe === 'function') unsubscribe()
+        }
+      }, [ctx])
+      return declared
+    }
+
+    function findComposerMount(anchor) {
+      if (!anchor || typeof anchor.closest !== 'function') return null
+      const seat = anchor.closest('[data-composer-seat]')
+      if (!seat) return null
+      const wrapper = anchor.closest('[data-chain-overlay-fallback="conversation.composer"]')
+      const container = wrapper !== null && seat.contains(wrapper) ? wrapper : seat
+      let node = anchor
+      while (node !== null && node.parentElement !== container) node = node.parentElement
+      if (node === null || node === container) return null
+      return { container, stack: node }
+    }
+
+    function hasVisibleControl(viewport) {
+      if (!viewport) return false
+      for (const el of viewport.querySelectorAll('*')) {
+        let style
+        try { style = window.getComputedStyle(el) } catch { continue }
+        if (!style || style.display === 'none' || style.display === 'contents' || style.visibility === 'hidden') continue
+        const rect = el.getBoundingClientRect()
+        if (rect.width > 0.5 && rect.height > 0.5) return true
+      }
+      return false
+    }
+
+    /**
+     * Standalone fallback used only when dsh-composer-dock-row is not loaded.
+     * The single-control host is inserted before .composerStack inside its
+     * conversation wrapper, so the composer stack and mascot anchor stay put.
+     */
+    function createStandaloneRow(ctx, Control) {
+      return function StandaloneMoveDock(props) {
+        const shared = useSharedRowDeclared(ctx)
+        const anchorRef = React.useRef(null)
+        const viewportRef = React.useRef(null)
+        const hostRef = React.useRef(null)
+        const inlineHostRef = React.useRef(null)
+        const [host, setHost] = React.useState(null)
+        const [inline, setInline] = React.useState(portalInto === null)
+        const [rowVisible, setRowVisible] = React.useState(false)
+        const useSessions = props.useSessions
+        const sessionId = props.sessionId
+        const allow = typeof useSessions === 'function'
+          ? useSessions((state) => {
+              const values = state === undefined ? undefined : state.byId?.[sessionId]?.projectionValues
+              return values?.sessionListMetadata?.blank === false
+            })
+          : true
+
+        useIsoLayoutEffect(() => {
+          if (!allow || shared || typeof document === 'undefined') return undefined
+          if (portalInto === null) {
+            setInline(true)
+            return undefined
+          }
+          const anchor = anchorRef.current
+          const target = findComposerMount(anchor)
+          if (target === null) {
+            setInline(true)
+            return undefined
+          }
+          const el = document.createElement('div')
+          el.className = 'wsm-solo-row wsm-solo-row--empty'
+          el.setAttribute('data-wsm-solo-row', '')
+          el.setAttribute('aria-hidden', 'true')
+          target.container.insertBefore(el, target.stack)
+          hostRef.current = el
+          setHost(el)
+          const ensure = () => {
+            const next = findComposerMount(anchor)
+            if (next === null) return
+            if (el.parentElement !== next.container || el.nextSibling !== next.stack) next.container.insertBefore(el, next.stack)
+          }
+          const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { try { ensure() } catch {} }) : null
+          observer?.observe(target.container, { childList: true })
+          const seat = anchor.closest('[data-composer-seat]')
+          const seatObserver = seat !== null && typeof MutationObserver === 'function'
+            ? new MutationObserver(() => { try { ensure() } catch {} })
+            : null
+          seatObserver?.observe(seat, { childList: true })
+          return () => {
+            observer?.disconnect()
+            seatObserver?.disconnect()
+            if (hostRef.current === el) hostRef.current = null
+            el.remove()
+            setHost(null)
+          }
+        }, [allow, shared])
+
+        useIsoLayoutEffect(() => {
+          if (inline || host === null) return
+          const show = allow && !shared && rowVisible
+          host.classList.toggle('wsm-solo-row--empty', !show)
+          if (show) {
+            host.removeAttribute('aria-hidden')
+            host.inert = false
+          } else {
+            host.setAttribute('aria-hidden', 'true')
+            host.inert = true
+          }
+        }, [inline, host, allow, shared, rowVisible])
+
+        useIsoLayoutEffect(() => {
+          const viewport = viewportRef.current
+          if (shared || !allow || viewport === null) {
+            setRowVisible(false)
+            return undefined
+          }
+          let disposed = false
+          let raf = 0
+          const measure = () => {
+            raf = 0
+            if (disposed) return
+            const vp = viewportRef.current
+            if (vp === null) return
+            const visible = hasVisibleControl(vp)
+            setRowVisible((prev) => (prev === visible ? prev : visible))
+          }
+          const schedule = () => {
+            if (disposed || raf !== 0) return
+            raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(measure) : setTimeout(measure, 0)
+          }
+          measure()
+          const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
+          ro?.observe(viewport)
+          const mo = typeof MutationObserver === 'function' ? new MutationObserver(schedule) : null
+          mo?.observe(viewport, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
+          if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') document.fonts.ready.then(schedule).catch(() => {})
+          return () => {
+            disposed = true
+            if (raf !== 0) {
+              if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+              else clearTimeout(raf)
+              raf = 0
+            }
+            ro?.disconnect()
+            mo?.disconnect()
+          }
+        }, [allow, shared, inline, host])
+
+        if (shared) return null
+        const anchor = h('span', { ref: anchorRef, className: 'wsm-solo-anchor', 'aria-hidden': 'true' })
+        if (!allow) return anchor
+        const body = h('div', { className: 'wsm-solo-viewport', ref: viewportRef }, h(Control, props))
+        if (inline) {
+          const show = rowVisible
+          return h(
+            React.Fragment,
+            null,
+            anchor,
+            h(
+              'div',
+              {
+                ref: inlineHostRef,
+                className: 'wsm-solo-row wsm-solo-row--inline' + (show ? '' : ' wsm-solo-row--empty'),
+                'aria-hidden': show ? undefined : 'true',
+                inert: show ? undefined : true,
+              },
+              body,
+            ),
+          )
+        }
+        if (host !== null && portalInto !== null) {
+          return h(React.Fragment, null, anchor, portalInto(body, host))
+        }
+        return anchor
       }
     }
 
@@ -1371,11 +1578,21 @@ window.__ModuleLoader__.load({
               setOpen(false)
             }
             const onKeyDown = (event) => { if (event.key === 'Escape') setOpen(false) }
+            const onScroll = (event) => {
+              const target = event.target
+              if (target instanceof Element && target.closest('.wsm-move-menu') !== null) return
+              setOpen(false)
+            }
+            const onResize = () => setOpen(false)
             document.addEventListener('mousedown', onPointerDown, true)
             document.addEventListener('keydown', onKeyDown, true)
+            window.addEventListener('scroll', onScroll, true)
+            window.addEventListener('resize', onResize)
             return () => {
               document.removeEventListener('mousedown', onPointerDown, true)
               document.removeEventListener('keydown', onKeyDown, true)
+              window.removeEventListener('scroll', onScroll, true)
+              window.removeEventListener('resize', onResize)
             }
           }, [open])
           React.useEffect(() => {
@@ -2661,16 +2878,33 @@ window.__ModuleLoader__.load({
           ),
         )
 
-        ctx.effect(() => {
-          window.__dshWorkspaceMoveControl = MoveWorkspaceControl
-          window.dispatchEvent(new Event('dsh:workspace-move-control-changed'))
-          return () => {
-            if (window.__dshWorkspaceMoveControl === MoveWorkspaceControl) {
-              try { delete window.__dshWorkspaceMoveControl } catch { window.__dshWorkspaceMoveControl = undefined }
-              window.dispatchEvent(new Event('dsh:workspace-move-control-changed'))
-            }
-          }
-        }, 'workspace-manager: composer move control')
+        const StandaloneMoveDock = createStandaloneRow(ctx, MoveWorkspaceControl)
+
+        // Preferred: join the shared row's child list slot (order 10, before the mode chip).
+        ctx.slots.inject(ITEMS_SLOT, () =>
+          ctx.slots.register(
+            {
+              name: ITEMS_SLOT,
+              id: 'workspace-move',
+              order: 10,
+              inject: (sessionId) => ({ sessionId }),
+            },
+            MoveWorkspaceControl,
+          ),
+        )
+
+        // Fallback: invisible native-slot entry + standalone host outside .composerStack.
+        ctx.slots.inject('conversation.input.dock', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.input.dock',
+              id: 'workspace-move',
+              order: 10,
+              inject: (sessionId) => ({ sessionId }),
+            },
+            StandaloneMoveDock,
+          ),
+        )
       },
     }
   },
